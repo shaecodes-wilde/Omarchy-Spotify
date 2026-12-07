@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Local CI gate. local-ci runs this before every push and every `gh pr merge`.
+# It runs the same scripts/test.sh as .github/workflows/validate.yml, with the
+# environment that workflow sets up, against this machine's Qt and Omarchy.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cache="${LOCAL_CI_CACHE:-$HOME/.t3/scratch/local-ci-cache}/Omarchy-Spotify"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target}"
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
+mkdir -p "$CARGO_TARGET_DIR"
+
+ran=() skipped=() current=""
+started=$SECONDS
+runtime=""
+trap 'rc=$?; [ -n "$runtime" ] && rm -rf -- "$runtime"; if [ $rc -ne 0 ]; then echo; echo "verify: FAIL in: ${current:-setup} (exit $rc)"; fi' EXIT
+step() {
+  current=$1; shift
+  echo; echo "==> $current"
+  local t=$SECONDS
+  "$@"
+  ran+=("$current ($((SECONDS - t))s)")
+}
+skip() { echo "SKIP: $1 ($2)"; skipped+=("$1 ($2)"); }
+
+# Mirror the CI job: headless Qt, a private runtime dir, no session bus and no
+# compositor, so nothing reaches the live desktop, keyring or user services.
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+export PATH="$OMARCHY_PATH/bin:/usr/lib/qt6/bin:$PATH"
+export QT_QPA_PLATFORM=offscreen
+unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
+runtime=$(mktemp -d /tmp/osv.XXXXXX)
+chmod 700 "$runtime"
+export XDG_RUNTIME_DIR="$runtime"
+
+for tool in qmllint qmltestrunner omarchy qs dbus-run-session rg jq socat; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "verify: missing required tool: $tool" >&2; exit 1; }
+done
+
+# scripts/test.sh: cargo fmt --check, cargo test, cargo clippy -D warnings
+# (backend), omarchy plugin validate, qmllint, qmltestrunner (tests/tst_*.qml),
+# Python helper tests, tests/test-scripts.sh, offscreen Quickshell integration
+# fixtures, and the forbidden-runtime-dependency scan.
+step "scripts/test.sh (same entry point as validate.yml)" bash scripts/test.sh
+
+skip "pinned Arch snapshot + Omarchy commit 97a86af from validate.yml" \
+  "uses this machine's Qt $(qmake6 -query QT_VERSION 2>/dev/null || echo '?') and Omarchy $(omarchy version 2>/dev/null || echo '?') instead"
+skip "release-backend.yml" "tag-triggered release build, aarch64 runner and GitHub build attestation"
+
+current=""
+echo
+echo "verify summary ($((SECONDS - started))s):"
+for r in "${ran[@]}"; do echo "  ran:  $r"; done
+for s in "${skipped[@]}"; do echo "  SKIP: $s"; done
+echo "verify: PASS"
